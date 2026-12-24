@@ -48,12 +48,14 @@ app.get('/', (req, res) => {
     input, textarea, button { width: 100%; padding: 10px; margin: 8px 0; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 14px; }
     button { background: #007bff; color: #fff; border: none; font-weight: bold; cursor: pointer; }
     button:hover { background: #0056b3; }
+    button:disabled { background: #94a3b8; cursor: not-allowed; }
     .received-card { text-align: left; min-height: 420px; }
     #items { text-align: left; }
     .item { background: #eef3f8; padding: 10px; border-radius: 8px; margin: 8px 0; word-break: break-all; }
     .item a { color: #0b5ed7; font-weight: 600; }
     img#qr { max-width: 220px; margin: 10px auto; display: block; }
     .badge { display: inline-block; font-size: 12px; background: #dbeafe; color: #1e40af; padding: 3px 8px; border-radius: 999px; margin-bottom: 6px; font-weight: 600; }
+    .status-msg { font-size: 13px; color: #334155; min-height: 18px; }
   </style>
 </head>
 <body>
@@ -79,7 +81,8 @@ app.get('/', (req, res) => {
       <div class="card">
         <h3>Send File(s) (Mobile → PC)</h3>
         <input type="file" id="fileInput" multiple />
-        <button onclick="sendFile()">Upload &amp; Create Link</button>
+        <button id="uploadBtn" onclick="sendFile()">Upload &amp; Create Link</button>
+        <div id="uploadStatus" class="status-msg"></div>
       </div>
     </div>
 
@@ -120,16 +123,44 @@ app.get('/', (req, res) => {
       document.getElementById('textInput').value = '';
     }
 
-    function sendFile() {
+    async function sendFile() {
       const input = document.getElementById('fileInput');
-      if (!input.files || input.files.length === 0) return;
-      const formData = new FormData();
-      for (const file of input.files) {
-        formData.append('files', file);
+      const btn = document.getElementById('uploadBtn');
+      const statusEl = document.getElementById('uploadStatus');
+
+      if (!input.files || input.files.length === 0) {
+        alert('Please select at least one file.');
+        return;
       }
-      formData.append('room', room);
-      fetch('/upload', { method: 'POST', body: formData })
-        .then(() => { input.value = ''; });
+
+      btn.disabled = true;
+      statusEl.innerText = 'Uploading...';
+
+      try {
+        const formData = new FormData();
+        for (const file of input.files) {
+          formData.append('files', file);
+        }
+        formData.append('room', room);
+
+        const res = await fetch('/upload', { method: 'POST', body: formData });
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok) {
+          statusEl.innerText = '';
+          alert('Upload failed: ' + (data.error || res.status));
+          return;
+        }
+
+        input.value = '';
+        statusEl.innerText = 'Sent to PC!';
+        setTimeout(() => { statusEl.innerText = ''; }, 3000);
+      } catch (err) {
+        statusEl.innerText = '';
+        alert('Network error while uploading.');
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     // Only PC (non-room QR screen) displays received links/files
@@ -167,45 +198,59 @@ app.get('/qr', async (req, res) => {
   res.json({ qr });
 });
 
-// Upload endpoint (single file or multiple files -> .zip)
-app.post('/upload', upload.array('files', 30), async (req, res) => {
-  const room = req.body.room;
-  const files = req.files;
-  if (!files || files.length === 0 || !room) return res.status(400).send('Error');
-
-  if (files.length === 1) {
-    const f = files[0];
-    io.to(room).emit('receive-file', {
-      name: f.originalname,
-      url: '/uploads/' + f.filename,
-      isZip: false
-    });
-    return res.json({ ok: true });
-  }
-
-  const zipName = 'noor-files-' + Date.now() + '.zip';
-  const zipPath = path.join(uploadDir, zipName);
-  const output = fs.createWriteStream(zipPath);
-  const archive = archiver('zip', { zlib: { level: 6 } });
-
-  output.on('close', () => {
-    for (const f of files) {
-      try { fs.unlinkSync(f.path); } catch (e) {}
+// Upload endpoint (single file or multiple files -> .zip) with safe error handling
+app.post('/upload', (req, res) => {
+  upload.array('files', 30)(req, res, async (err) => {
+    if (err) {
+      return res.status(400).json({ error: err.message || 'Upload failed' });
     }
-    io.to(room).emit('receive-file', {
-      name: zipName,
-      url: '/uploads/' + zipName,
-      isZip: true
-    });
-    res.json({ ok: true });
-  });
+    const room = req.body.room;
+    const files = req.files;
+    if (!files || files.length === 0 || !room) {
+      return res.status(400).json({ error: 'No files or room missing' });
+    }
 
-  archive.on('error', (err) => res.status(500).send(err.message));
-  archive.pipe(output);
-  for (const f of files) {
-    archive.file(f.path, { name: f.originalname });
-  }
-  await archive.finalize();
+    if (files.length === 1) {
+      const f = files[0];
+      io.to(room).emit('receive-file', {
+        name: f.originalname,
+        url: '/uploads/' + f.filename,
+        isZip: false
+      });
+      return res.json({ ok: true });
+    }
+
+    try {
+      const zipName = 'noor-files-' + Date.now() + '.zip';
+      const zipPath = path.join(uploadDir, zipName);
+      const output = fs.createWriteStream(zipPath);
+      const archive = archiver('zip', { zlib: { level: 6 } });
+
+      output.on('close', () => {
+        for (const f of files) {
+          try { fs.unlinkSync(f.path); } catch (e) {}
+        }
+        io.to(room).emit('receive-file', {
+          name: zipName,
+          url: '/uploads/' + zipName,
+          isZip: true
+        });
+        res.json({ ok: true });
+      });
+
+      archive.on('error', (zipErr) => {
+        res.status(500).json({ error: zipErr.message || 'ZIP failed' });
+      });
+
+      archive.pipe(output);
+      for (const f of files) {
+        archive.file(f.path, { name: f.originalname });
+      }
+      await archive.finalize();
+    } catch (e) {
+      res.status(500).json({ error: e.message || 'Server ZIP error' });
+    }
+  });
 });
 
 // Socket.io events
