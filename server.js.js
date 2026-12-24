@@ -29,7 +29,7 @@ const upload = multer({
 app.use('/uploads', express.static(uploadDir));
 app.use(express.json());
 
-// Home page: Mobile -> PC only
+// Home page: Mobile -> PC only (Received panel on the right)
 app.get('/', (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -39,12 +39,16 @@ app.get('/', (req, res) => {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Noor File transfer</title>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 520px; margin: 20px auto; padding: 15px; background: #f4f6f9; text-align: center; color: #111827; }
-    .card { background: #ffffff; padding: 20px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); margin-bottom: 15px; }
+    * { box-sizing: border-box; }
+    body { font-family: Arial, sans-serif; max-width: 980px; margin: 20px auto; padding: 15px; background: #f4f6f9; color: #111827; }
+    .layout { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 780px) { .layout { grid-template-columns: 1fr; } }
+    .card { background: #ffffff; padding: 20px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); margin-bottom: 15px; text-align: center; }
     .dev { color: #4b5563; font-size: 13px; margin-top: 4px; font-weight: 600; }
-    input, textarea, button { width: 100%; padding: 10px; margin: 8px 0; border-radius: 8px; border: 1px solid #cbd5e1; box-sizing: border-box; font-size: 14px; }
+    input, textarea, button { width: 100%; padding: 10px; margin: 8px 0; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 14px; }
     button { background: #007bff; color: #fff; border: none; font-weight: bold; cursor: pointer; }
     button:hover { background: #0056b3; }
+    .received-card { text-align: left; min-height: 420px; }
     #items { text-align: left; }
     .item { background: #eef3f8; padding: 10px; border-radius: 8px; margin: 8px 0; word-break: break-all; }
     .item a { color: #0b5ed7; font-weight: 600; }
@@ -53,32 +57,38 @@ app.get('/', (req, res) => {
   </style>
 </head>
 <body>
-  <div class="card">
-    <h2>Noor File transfer</h2>
-    <div class="dev">Developer: Nuruzzaman Hossain</div>
-    <div class="badge">Mobile → PC Only</div>
-    <p id="status">Connecting...</p>
-    <div id="qrBox">
-      <p>Scan with your phone:</p>
-      <img id="qr" src="" alt="QR Code" />
+  <div class="layout">
+    <div class="left-col">
+      <div class="card">
+        <h2>Noor File transfer</h2>
+        <div class="dev">Developer: Nuruzzaman Hossain</div>
+        <div class="badge">Mobile → PC Only</div>
+        <p id="status">Connecting...</p>
+        <div id="qrBox">
+          <p>Scan with your phone:</p>
+          <img id="qr" src="" alt="QR Code" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Send Link or Text (Mobile → PC)</h3>
+        <textarea id="textInput" rows="2" placeholder="Paste link or text from phone..."></textarea>
+        <button onclick="sendText()">Send to PC</button>
+      </div>
+
+      <div class="card">
+        <h3>Send File(s) (Mobile → PC)</h3>
+        <input type="file" id="fileInput" multiple />
+        <button onclick="sendFile()">Upload &amp; Create Link</button>
+      </div>
     </div>
-  </div>
 
-  <div class="card">
-    <h3>Send Link or Text (Mobile → PC)</h3>
-    <textarea id="textInput" rows="2" placeholder="Paste link or text from phone..."></textarea>
-    <button onclick="sendText()">Send to PC</button>
-  </div>
-
-  <div class="card">
-    <h3>Send File(s) (Mobile → PC)</h3>
-    <input type="file" id="fileInput" multiple />
-    <button onclick="sendFile()">Upload &amp; Create Link</button>
-  </div>
-
-  <div class="card">
-    <h3>Received on PC (Cleared on Refresh)</h3>
-    <div id="items"></div>
+    <div class="right-col" id="receivedCol">
+      <div class="card received-card">
+        <h3>Received on PC (Cleared on Refresh)</h3>
+        <div id="items"></div>
+      </div>
+    </div>
   </div>
 
   <script src="/socket.io/socket.io.js"></script>
@@ -95,6 +105,7 @@ app.get('/', (req, res) => {
         .then(data => { document.getElementById('qr').src = data.qr; });
     } else {
       document.getElementById('qrBox').style.display = 'none';
+      document.getElementById('receivedCol').style.display = 'none';
     }
 
     socket.emit('join-room', room);
