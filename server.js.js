@@ -29,7 +29,7 @@ const upload = multer({
 app.use('/uploads', express.static(uploadDir));
 app.use(express.json());
 
-// Home page (Clean English UI + Multi-file ZIP link)
+// Home page: Mobile -> PC only
 app.get('/', (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -49,12 +49,14 @@ app.get('/', (req, res) => {
     .item { background: #eef3f8; padding: 10px; border-radius: 8px; margin: 8px 0; word-break: break-all; }
     .item a { color: #0b5ed7; font-weight: 600; }
     img#qr { max-width: 220px; margin: 10px auto; display: block; }
+    .badge { display: inline-block; font-size: 12px; background: #dbeafe; color: #1e40af; padding: 3px 8px; border-radius: 999px; margin-bottom: 6px; font-weight: 600; }
   </style>
 </head>
 <body>
   <div class="card">
     <h2>Noor File transfer</h2>
     <div class="dev">Developer: Nuruzzaman Hossain</div>
+    <div class="badge">Mobile → PC Only</div>
     <p id="status">Connecting...</p>
     <div id="qrBox">
       <p>Scan with your phone:</p>
@@ -63,19 +65,19 @@ app.get('/', (req, res) => {
   </div>
 
   <div class="card">
-    <h3>Send Link or Text</h3>
-    <textarea id="textInput" rows="2" placeholder="Paste link or text..."></textarea>
-    <button onclick="sendText()">Send</button>
+    <h3>Send Link or Text (Mobile → PC)</h3>
+    <textarea id="textInput" rows="2" placeholder="Paste link or text from phone..."></textarea>
+    <button onclick="sendText()">Send to PC</button>
   </div>
 
   <div class="card">
-    <h3>Send File(s) (Multiple files auto-create a .zip link)</h3>
+    <h3>Send File(s) (Mobile → PC)</h3>
     <input type="file" id="fileInput" multiple />
     <button onclick="sendFile()">Upload &amp; Create Link</button>
   </div>
 
   <div class="card">
-    <h3>Received Files &amp; Links</h3>
+    <h3>Received on PC (Cleared on Refresh)</h3>
     <div id="items"></div>
   </div>
 
@@ -83,10 +85,10 @@ app.get('/', (req, res) => {
   <script>
     const socket = io();
     const urlParams = new URLSearchParams(window.location.search);
-    let room = urlParams.get('room');
+    const room = urlParams.get('room') || Math.random().toString(36).substring(2, 8);
+    const isPhone = urlParams.has('room');
 
-    if (!room) {
-      room = Math.random().toString(36).substring(2, 8);
+    if (!isPhone) {
       const joinUrl = window.location.origin + '/?room=' + room;
       fetch('/qr?text=' + encodeURIComponent(joinUrl))
         .then(r => r.json())
@@ -119,26 +121,29 @@ app.get('/', (req, res) => {
         .then(() => { input.value = ''; });
     }
 
-    socket.on('receive-text', (text) => {
-      const div = document.createElement('div');
-      div.className = 'item';
-      const isUrl = text.startsWith('http://') || text.startsWith('https://');
-      div.innerHTML = isUrl
-        ? '<a href="' + text + '" target="_blank">' + text + '</a>'
-        : text;
-      document.getElementById('items').prepend(div);
-    });
+    // Only PC (non-room QR screen) displays received links/files
+    if (!isPhone) {
+      socket.on('receive-text', (text) => {
+        const div = document.createElement('div');
+        div.className = 'item';
+        const isUrl = text.startsWith('http://') || text.startsWith('https://');
+        div.innerHTML = isUrl
+          ? '<a href="' + text + '" target="_blank">' + text + '</a>'
+          : text;
+        document.getElementById('items').prepend(div);
+      });
 
-    socket.on('receive-file', (file) => {
-      const div = document.createElement('div');
-      div.className = 'item';
-      const fullUrl = window.location.origin + file.url;
-      div.innerHTML =
-        (file.isZip ? 'ZIP Link: ' : 'File Link: ') +
-        '<a href="' + file.url + '" download="' + file.name + '">' + file.name + ' (Download)</a>' +
-        '<div style="font-size:12px;color:#475569;margin-top:4px;">' + fullUrl + '</div>';
-      document.getElementById('items').prepend(div);
-    });
+      socket.on('receive-file', (file) => {
+        const div = document.createElement('div');
+        div.className = 'item';
+        const fullUrl = window.location.origin + file.url;
+        div.innerHTML =
+          (file.isZip ? 'ZIP Link: ' : 'File Link: ') +
+          '<a href="' + file.url + '" download="' + file.name + '">' + file.name + ' (Download)</a>' +
+          '<div style="font-size:12px;color:#475569;margin-top:4px;">' + fullUrl + '</div>';
+        document.getElementById('items').prepend(div);
+      });
+    }
   </script>
 </body>
 </html>
