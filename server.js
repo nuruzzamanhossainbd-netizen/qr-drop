@@ -10,7 +10,7 @@ const fs = require('fs');
 const app = express();
 const server = http.createServer(app);
 
-// Keep-alive & low-latency TCP settings
+// Keep-alive & timeout settings for Render proxies
 server.keepAliveTimeout = 120000;
 server.headersTimeout = 125000;
 server.requestTimeout = 0;
@@ -18,7 +18,7 @@ server.requestTimeout = 0;
 const io = new Server(server, {
   pingTimeout: 60000,
   pingInterval: 25000,
-  perMessageDeflate: false, // Avoid CPU overhead on control events
+  perMessageDeflate: false,
   transports: ['websocket', 'polling']
 });
 
@@ -26,7 +26,6 @@ const io = new Server(server, {
 const uploadDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
 
-// Track original names & room files in memory (cleared on Clear / restart)
 const fileMeta = new Map(); // safeFilename -> { originalName, isZip }
 const roomFiles = new Map(); // room -> Set(safeFilename)
 
@@ -60,7 +59,7 @@ app.get('/health', (req, res) => {
   res.status(200).json({ ok: true });
 });
 
-// Super-fast streaming download with Range support & explicit Content-Length
+// Fast streaming download with Range support
 app.get('/download/:filename', (req, res) => {
   const filename = path.basename(req.params.filename || '');
   const filePath = path.join(uploadDir, filename);
@@ -98,15 +97,19 @@ app.get('/download/:filename', (req, res) => {
     res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
     res.setHeader('Content-Length', end - start + 1);
 
-    fs.createReadStream(filePath, { start, end, highWaterMark: 1024 * 1024 }).pipe(res);
+    const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 262144 });
+    stream.on('error', () => res.end());
+    stream.pipe(res);
     return;
   }
 
   res.setHeader('Content-Length', stat.size);
-  fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 }).pipe(res);
+  const stream = fs.createReadStream(filePath, { highWaterMark: 262144 });
+  stream.on('error', () => res.end());
+  stream.pipe(res);
 });
 
-// Home page: Mobile <-> PC Room (Fast UI + Copy + Store-mode ZIP)
+// Home page: Mobile <-> PC Room
 app.get('/', (req, res) => {
   res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -358,6 +361,7 @@ app.get('/', (req, res) => {
       ta.setAttribute('readonly', '');
       ta.style.position = 'fixed';
       ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
       document.body.appendChild(ta);
       ta.focus();
       ta.select();
@@ -443,7 +447,6 @@ app.get('/', (req, res) => {
 </html>`);
 });
 
-// QR endpoint
 app.get('/qr', async (req, res) => {
   try {
     const qr = await QRCode.toDataURL(req.query.text || '');
@@ -453,9 +456,10 @@ app.get('/qr', async (req, res) => {
   }
 });
 
-// Upload endpoint (single file or instant store-mode .zip)
 app.post('/upload', (req, res) => {
-  req.socket.setNoDelay(true);
+  if (req.socket && typeof req.socket.setNoDelay === 'function') {
+    req.socket.setNoDelay(true);
+  }
 
   upload.array('files', 30)(req, res, (err) => {
     if (err) {
@@ -483,11 +487,10 @@ app.post('/upload', (req, res) => {
       return res.status(200).json({ ok: true });
     }
 
-    // Store mode (no CPU compression delay -> super fast ZIP)
     const zipName = 'noor-files-' + Date.now() + '.zip';
     const zipPath = path.join(uploadDir, zipName);
-    const output = fs.createWriteStream(zipPath, { highWaterMark: 1024 * 1024 });
-    const archive = archiver('zip', { store: true });
+    const output = fs.createWriteStream(zipPath, { highWaterMark: 262144 });
+    const archive = archiver('zip', { zlib: { level: 0 } });
 
     let responded = false;
     const fail = (msg) => {
@@ -527,7 +530,6 @@ app.post('/upload', (req, res) => {
   });
 });
 
-// Clear temporary files for room
 app.post('/clear', (req, res) => {
   const room = req.body && req.body.room;
   if (room && roomFiles.has(room)) {
@@ -540,10 +542,10 @@ app.post('/clear', (req, res) => {
   res.json({ ok: true });
 });
 
-// Socket.io events
 io.on('connection', (socket) => {
-  if (socket.conn && socket.conn.transport && socket.conn.transport.socket) {
-    socket.conn.transport.socket.setNoDelay(true);
+  const rawSocket = socket.conn && socket.conn.transport && socket.conn.transport.socket;
+  if (rawSocket && typeof rawSocket.setNoDelay === 'function') {
+    rawSocket.setNoDelay(true);
   }
   socket.on('join-room', (room) => socket.join(room));
   socket.on('send-text', ({ room, direction, text }) => {
@@ -554,6 +556,14 @@ io.on('connection', (socket) => {
       });
     }
   });
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
+
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled Rejection:', err);
 });
 
 const PORT = process.env.PORT || 3000;
