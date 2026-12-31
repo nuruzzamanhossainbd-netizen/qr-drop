@@ -42,7 +42,7 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 50 * 1024 * 1024, // 50 MB per file (safer on Render Free)
+    fileSize: 50 * 1024 * 1024, // 50 MB per file
     files: 30
   }
 });
@@ -55,7 +55,7 @@ app.get('/health', (req, res) => {
   res.status(200).json({ ok: true });
 });
 
-// Home page: Mobile -> PC only (Received panel on the right)
+// Home page: Mobile -> PC on left, PC -> Mobile upload & Received on right
 app.get('/', (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -66,7 +66,7 @@ app.get('/', (req, res) => {
   <title>Noor File transfer</title>
   <style>
     * { box-sizing: border-box; }
-    body { font-family: Arial, sans-serif; max-width: 980px; margin: 20px auto; padding: 15px; background: #f4f6f9; color: #111827; }
+    body { font-family: Arial, sans-serif; max-width: 1020px; margin: 20px auto; padding: 15px; background: #f4f6f9; color: #111827; }
     .layout { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
     @media (max-width: 780px) { .layout { grid-template-columns: 1fr; } }
     .card { background: #ffffff; padding: 20px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); margin-bottom: 15px; text-align: center; }
@@ -75,9 +75,9 @@ app.get('/', (req, res) => {
     button { background: #007bff; color: #fff; border: none; font-weight: bold; cursor: pointer; }
     button:hover { background: #0056b3; }
     button:disabled { background: #94a3b8; cursor: not-allowed; }
-    .btn-secondary { background: #334155; }
-    .btn-secondary:hover { background: #1e293b; }
-    .received-card { text-align: left; min-height: 420px; }
+    .btn-pc { background: #0f766e; }
+    .btn-pc:hover { background: #115e59; }
+    .received-card { text-align: left; min-height: 260px; }
     .received-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
     .received-head h3 { margin: 0; }
     .clear-btn { width: auto; padding: 6px 12px; margin: 0; font-size: 12px; background: #dc2626; }
@@ -85,7 +85,7 @@ app.get('/', (req, res) => {
     #items { text-align: left; margin-top: 12px; }
     .item { background: #eef3f8; padding: 10px; border-radius: 8px; margin: 8px 0; word-break: break-all; }
     .item a { color: #0b5ed7; font-weight: 600; }
-    .copy-link-btn { width: auto; padding: 4px 10px; margin: 6px 0 0; font-size: 12px; background: #0f766e; }
+    .copy-link-btn { width: auto; padding: 4px 10px; margin: 6px 0 0; font-size: 12px; background: #334155; }
     img#qr { max-width: 220px; margin: 10px auto; display: block; }
     .badge { display: inline-block; font-size: 12px; background: #dbeafe; color: #1e40af; padding: 3px 8px; border-radius: 999px; margin-bottom: 6px; font-weight: 600; }
     .status-msg { font-size: 13px; color: #334155; min-height: 18px; }
@@ -97,7 +97,7 @@ app.get('/', (req, res) => {
       <div class="card">
         <h2>Noor File transfer</h2>
         <div class="dev">Developer: Nuruzzaman Hossain</div>
-        <div class="badge">Mobile → PC Only</div>
+        <div class="badge">Mobile ↔ PC Room</div>
         <p id="status">Connecting...</p>
         <div id="qrBox">
           <p>Scan with your phone:</p>
@@ -108,20 +108,32 @@ app.get('/', (req, res) => {
       <div class="card">
         <h3>Send Link or Text (Mobile → PC)</h3>
         <textarea id="textInput" rows="2" placeholder="Paste link or text from phone..."></textarea>
-        <button id="sendTextBtn" onclick="sendText()">Send to PC</button>
+        <button id="sendTextBtn" onclick="sendText('m2p')">Send to PC</button>
         <div id="textStatus" class="status-msg"></div>
       </div>
 
       <div class="card">
         <h3>Send File(s) (Mobile → PC)</h3>
         <input type="file" id="fileInput" multiple />
-        <button id="uploadBtn" onclick="sendFile()">Upload &amp; Create Link</button>
+        <button id="uploadBtn" onclick="sendFile('m2p')">Upload &amp; Create Link</button>
         <div id="uploadStatus" class="status-msg"></div>
       </div>
     </div>
 
-    <div class="right-col" id="receivedCol">
-      <div class="card received-card">
+    <div class="right-col" id="rightCol">
+      <div class="card" id="pcToMobileCard">
+        <h3>Upload File(s) (PC → Mobile)</h3>
+        <input type="file" id="pcFileInput" multiple />
+        <button class="btn-pc" id="pcUploadBtn" onclick="sendFile('p2m')">Upload to Mobile</button>
+        <div id="pcUploadStatus" class="status-msg"></div>
+
+        <h3 style="margin-top:14px;">Send Link or Text (PC → Mobile)</h3>
+        <textarea id="pcTextInput" rows="2" placeholder="Paste link or text from PC..."></textarea>
+        <button class="btn-pc" id="pcSendTextBtn" onclick="sendText('p2m')">Send to Mobile</button>
+        <div id="pcTextStatus" class="status-msg"></div>
+      </div>
+
+      <div class="card received-card" id="receivedCol">
         <div class="received-head">
           <h3>Received on PC (Cleared on Refresh)</h3>
           <button class="clear-btn" onclick="clearList()">Clear</button>
@@ -152,6 +164,7 @@ app.get('/', (req, res) => {
         .catch(() => {});
     } else {
       document.getElementById('qrBox').style.display = 'none';
+      document.getElementById('pcToMobileCard').style.display = 'none';
       document.getElementById('receivedCol').style.display = 'none';
     }
 
@@ -168,9 +181,10 @@ app.get('/', (req, res) => {
       document.getElementById('status').innerText = 'Reconnecting... (Room: ' + room + ')';
     });
 
-    function sendText() {
-      const el = document.getElementById('textInput');
-      const statusEl = document.getElementById('textStatus');
+    function sendText(direction) {
+      const isPc = direction === 'p2m';
+      const el = document.getElementById(isPc ? 'pcTextInput' : 'textInput');
+      const statusEl = document.getElementById(isPc ? 'pcTextStatus' : 'textStatus');
       const text = el.value.trim();
       if (!text) return;
 
@@ -180,16 +194,17 @@ app.get('/', (req, res) => {
         return;
       }
 
-      socket.emit('send-text', { room, text });
+      socket.emit('send-text', { room, direction, text });
       el.value = '';
       statusEl.innerText = 'Sent!';
       setTimeout(() => { statusEl.innerText = ''; }, 2000);
     }
 
-    function sendFile() {
-      const input = document.getElementById('fileInput');
-      const btn = document.getElementById('uploadBtn');
-      const statusEl = document.getElementById('uploadStatus');
+    function sendFile(direction) {
+      const isPc = direction === 'p2m';
+      const input = document.getElementById(isPc ? 'pcFileInput' : 'fileInput');
+      const btn = document.getElementById(isPc ? 'pcUploadBtn' : 'uploadBtn');
+      const statusEl = document.getElementById(isPc ? 'pcUploadStatus' : 'uploadStatus');
 
       if (!input.files || input.files.length === 0) {
         alert('Please select at least one file.');
@@ -201,13 +216,14 @@ app.get('/', (req, res) => {
         formData.append('files', file);
       }
       formData.append('room', room);
+      formData.append('direction', direction);
 
       btn.disabled = true;
       statusEl.innerText = 'Uploading... 0%';
 
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/upload', true);
-      xhr.timeout = 180000; // 3 minutes
+      xhr.timeout = 180000;
 
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
@@ -223,7 +239,7 @@ app.get('/', (req, res) => {
 
         if (xhr.status >= 200 && xhr.status < 300) {
           input.value = '';
-          statusEl.innerText = 'Sent to PC!';
+          statusEl.innerText = isPc ? 'Sent to Mobile!' : 'Sent to PC!';
           setTimeout(() => { statusEl.innerText = ''; }, 3000);
         } else {
           statusEl.innerText = '';
@@ -261,28 +277,60 @@ app.get('/', (req, res) => {
       }
     }
 
+    function renderTextItem(targetId, text, prefix) {
+      const div = document.createElement('div');
+      div.className = 'item';
+      const isUrl = text.startsWith('http://') || text.startsWith('https://');
+      const safeText = String(text).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      div.innerHTML =
+        (prefix ? '<strong>' + prefix + ':</strong> ' : '') +
+        (isUrl ? '<a href="' + safeText + '" target="_blank" rel="noopener">' + safeText + '</a>' : safeText) +
+        '<div><button class="copy-link-btn" onclick="copyText(' + JSON.stringify(text) + ')">Copy</button></div>';
+      document.getElementById(targetId).prepend(div);
+    }
+
+    function renderFileItem(targetId, file, prefix) {
+      const div = document.createElement('div');
+      div.className = 'item';
+      const fullUrl = window.location.origin + file.url;
+      div.innerHTML =
+        (prefix ? '<strong>' + prefix + '</strong> - ' : '') +
+        (file.isZip ? 'ZIP Link: ' : 'File Link: ') +
+        '<a href="' + file.url + '" download="' + file.name + '">' + file.name + ' (Download)</a>' +
+        '<div style="font-size:12px;color:#475569;margin-top:4px;">' + fullUrl + '</div>' +
+        '<div><button class="copy-link-btn" onclick="copyText(' + JSON.stringify(fullUrl) + ')">Copy Link</button></div>';
+      document.getElementById(targetId).prepend(div);
+    }
+
     if (!isPhone) {
-      socket.on('receive-text', (text) => {
-        const div = document.createElement('div');
-        div.className = 'item';
-        const isUrl = text.startsWith('http://') || text.startsWith('https://');
-        const safeText = String(text).replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        div.innerHTML =
-          (isUrl ? '<a href="' + safeText + '" target="_blank" rel="noopener">' + safeText + '</a>' : safeText) +
-          '<div><button class="copy-link-btn" onclick="copyText(' + JSON.stringify(text) + ')">Copy</button></div>';
-        document.getElementById('items').prepend(div);
+      socket.on('receive-text', ({ direction, text }) => {
+        if (direction === 'p2m') {
+          renderTextItem('items', text, 'Sent to Mobile');
+        } else {
+          renderTextItem('items', text, 'From Mobile');
+        }
       });
 
-      socket.on('receive-file', (file) => {
-        const div = document.createElement('div');
-        div.className = 'item';
-        const fullUrl = window.location.origin + file.url;
-        div.innerHTML =
-          (file.isZip ? 'ZIP Link: ' : 'File Link: ') +
-          '<a href="' + file.url + '" download="' + file.name + '">' + file.name + ' (Download)</a>' +
-          '<div style="font-size:12px;color:#475569;margin-top:4px;">' + fullUrl + '</div>' +
-          '<div><button class="copy-link-btn" onclick="copyText(' + JSON.stringify(fullUrl) + ')">Copy Link</button></div>';
-        document.getElementById('items').prepend(div);
+      socket.on('receive-file', ({ direction, file }) => {
+        if (direction === 'p2m') {
+          renderFileItem('items', file, 'Sent to Mobile');
+        } else {
+          renderFileItem('items', file, 'From Mobile');
+        }
+      });
+    } else {
+      // Phone screen shows files/links uploaded from PC
+      const phoneBox = document.createElement('div');
+      phoneBox.className = 'card received-card';
+      phoneBox.innerHTML = '<h3>Files &amp; Links from PC</h3><div id="phoneItems"></div>';
+      document.querySelector('.left-col').appendChild(phoneBox);
+
+      socket.on('receive-text', ({ direction, text }) => {
+        if (direction === 'p2m') renderTextItem('phoneItems', text, 'From PC');
+      });
+
+      socket.on('receive-file', ({ direction, file }) => {
+        if (direction === 'p2m') renderFileItem('phoneItems', file, 'From PC');
       });
     }
   </script>
@@ -309,6 +357,7 @@ app.post('/upload', (req, res) => {
     }
 
     const room = req.body.room;
+    const direction = req.body.direction === 'p2m' ? 'p2m' : 'm2p';
     const files = req.files;
     if (!files || files.length === 0 || !room) {
       return res.status(400).json({ error: 'No files or room missing' });
@@ -318,9 +367,12 @@ app.post('/upload', (req, res) => {
       const f = files[0];
       trackFile(room, f.filename);
       io.to(room).emit('receive-file', {
-        name: f.originalname,
-        url: '/uploads/' + f.filename,
-        isZip: false
+        direction,
+        file: {
+          name: f.originalname,
+          url: '/uploads/' + f.filename,
+          isZip: false
+        }
       });
       return res.status(200).json({ ok: true });
     }
@@ -344,9 +396,12 @@ app.post('/upload', (req, res) => {
       }
       trackFile(room, zipName);
       io.to(room).emit('receive-file', {
-        name: zipName,
-        url: '/uploads/' + zipName,
-        isZip: true
+        direction,
+        file: {
+          name: zipName,
+          url: '/uploads/' + zipName,
+          isZip: true
+        }
       });
       if (!responded) {
         responded = true;
@@ -380,9 +435,12 @@ app.post('/clear', (req, res) => {
 // Socket.io events
 io.on('connection', (socket) => {
   socket.on('join-room', (room) => socket.join(room));
-  socket.on('send-text', ({ room, text }) => {
+  socket.on('send-text', ({ room, direction, text }) => {
     if (room && typeof text === 'string') {
-      io.to(room).emit('receive-text', text);
+      io.to(room).emit('receive-text', {
+        direction: direction === 'p2m' ? 'p2m' : 'm2p',
+        text
+      });
     }
   });
 });
