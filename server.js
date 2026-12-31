@@ -10,22 +10,30 @@ const fs = require('fs');
 const app = express();
 const server = http.createServer(app);
 
+// Keep-alive & low-latency TCP settings
 server.keepAliveTimeout = 120000;
 server.headersTimeout = 125000;
+server.requestTimeout = 0;
 
 const io = new Server(server, {
   pingTimeout: 60000,
   pingInterval: 25000,
+  perMessageDeflate: false, // Avoid CPU overhead on control events
   transports: ['websocket', 'polling']
 });
 
+// Temporary upload folder
 const uploadDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
 
-const roomFiles = new Map();
-function trackFile(room, filename) {
-  if (!roomFiles.has(room)) roomFiles.set(room, []);
-  roomFiles.get(room).push(filename);
+// Track original names & room files in memory (cleared on Clear / restart)
+const fileMeta = new Map(); // safeFilename -> { originalName, isZip }
+const roomFiles = new Map(); // room -> Set(safeFilename)
+
+function trackFile(room, filename, originalName, isZip = false) {
+  fileMeta.set(filename, { originalName, isZip });
+  if (!roomFiles.has(room)) roomFiles.set(room, new Set());
+  roomFiles.get(room).add(filename);
 }
 
 const storage = multer.diskStorage({
@@ -39,18 +47,66 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 50 * 1024 * 1024,
+    fileSize: 100 * 1024 * 1024, // 100 MB per file
     files: 30
   }
 });
 
-app.use('/uploads', express.static(uploadDir));
-app.use(express.json());
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
 
+// Health check
 app.get('/health', (req, res) => {
   res.status(200).json({ ok: true });
 });
 
+// Super-fast streaming download with Range support & explicit Content-Length
+app.get('/download/:filename', (req, res) => {
+  const filename = path.basename(req.params.filename || '');
+  const filePath = path.join(uploadDir, filename);
+
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).send('File expired or cleared.');
+  }
+
+  const stat = fs.statSync(filePath);
+  const meta = fileMeta.get(filename);
+  const downloadName = (meta && meta.originalName) || filename;
+  const encodedName = encodeURIComponent(downloadName);
+
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${downloadName.replace(/"/g, '_')}"; filename*=UTF-8''${encodedName}`
+  );
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  const range = req.headers.range;
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+
+    if (isNaN(start) || isNaN(end) || start > end || end >= stat.size) {
+      res.status(416).setHeader('Content-Range', `bytes */${stat.size}`);
+      return res.end();
+    }
+
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+    res.setHeader('Content-Length', end - start + 1);
+
+    fs.createReadStream(filePath, { start, end, highWaterMark: 1024 * 1024 }).pipe(res);
+    return;
+  }
+
+  res.setHeader('Content-Length', stat.size);
+  fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 }).pipe(res);
+});
+
+// Home page: Mobile <-> PC Room (Fast UI + Copy + Store-mode ZIP)
 app.get('/', (req, res) => {
   res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -80,6 +136,8 @@ app.get('/', (req, res) => {
     .item { background: #eef3f8; padding: 10px; border-radius: 8px; margin: 8px 0; word-break: break-all; }
     .item a { color: #0b5ed7; font-weight: 600; }
     .copy-link-btn { width: auto; padding: 4px 10px; margin: 6px 0 0; font-size: 12px; background: #334155; }
+    .progress-wrap { width: 100%; height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; display: none; margin-top: 4px; }
+    .progress-bar { height: 100%; width: 0%; background: #16a34a; transition: width 0.1s linear; }
     img#qr { max-width: 220px; margin: 10px auto; display: block; }
     .badge { display: inline-block; font-size: 12px; background: #dbeafe; color: #1e40af; padding: 3px 8px; border-radius: 999px; margin-bottom: 6px; font-weight: 600; }
     .status-msg { font-size: 13px; color: #334155; min-height: 18px; }
@@ -91,7 +149,7 @@ app.get('/', (req, res) => {
       <div class="card">
         <h2>Noor File transfer</h2>
         <div class="dev">Developer: Nuruzzaman Hossain</div>
-        <div class="badge">Mobile &harr; PC Room</div>
+        <div class="badge">Mobile &harr; PC Room (Turbo Mode)</div>
         <p id="status">Connecting...</p>
         <div id="qrBox">
           <p>Scan with your phone:</p>
@@ -110,6 +168,7 @@ app.get('/', (req, res) => {
         <h3>Send File(s) (Mobile &rarr; PC)</h3>
         <input type="file" id="fileInput" multiple />
         <button id="uploadBtn" type="button" onclick="sendFile('m2p')">Upload &amp; Create Link</button>
+        <div class="progress-wrap" id="m2pProgWrap"><div class="progress-bar" id="m2pProgBar"></div></div>
         <div id="uploadStatus" class="status-msg"></div>
       </div>
     </div>
@@ -119,6 +178,7 @@ app.get('/', (req, res) => {
         <h3>Upload File(s) (PC &rarr; Mobile)</h3>
         <input type="file" id="pcFileInput" multiple />
         <button class="btn-pc" id="pcUploadBtn" type="button" onclick="sendFile('p2m')">Upload to Mobile</button>
+        <div class="progress-wrap" id="p2mProgWrap"><div class="progress-bar" id="p2mProgBar"></div></div>
         <div id="pcUploadStatus" class="status-msg"></div>
 
         <h3 style="margin-top:14px;">Send Link or Text (PC &rarr; Mobile)</h3>
@@ -143,7 +203,7 @@ app.get('/', (req, res) => {
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000
+      reconnectionDelay: 800
     });
 
     const urlParams = new URLSearchParams(window.location.search);
@@ -162,12 +222,8 @@ app.get('/', (req, res) => {
       document.getElementById('receivedCol').style.display = 'none';
     }
 
-    function joinRoom() {
-      socket.emit('join-room', room);
-    }
-
     socket.on('connect', () => {
-      joinRoom();
+      socket.emit('join-room', room);
       document.getElementById('status').innerText = 'Room active: ' + room;
     });
 
@@ -184,14 +240,14 @@ app.get('/', (req, res) => {
 
       if (!socket.connected) {
         socket.connect();
-        statusEl.innerText = 'Reconnecting, please try again in 2s...';
+        statusEl.innerText = 'Reconnecting...';
         return;
       }
 
       socket.emit('send-text', { room, direction, text });
       el.value = '';
       statusEl.innerText = 'Sent!';
-      setTimeout(() => { statusEl.innerText = ''; }, 2000);
+      setTimeout(() => { statusEl.innerText = ''; }, 1500);
     }
 
     function sendFile(direction) {
@@ -199,6 +255,8 @@ app.get('/', (req, res) => {
       const input = document.getElementById(isPc ? 'pcFileInput' : 'fileInput');
       const btn = document.getElementById(isPc ? 'pcUploadBtn' : 'uploadBtn');
       const statusEl = document.getElementById(isPc ? 'pcUploadStatus' : 'uploadStatus');
+      const progWrap = document.getElementById(isPc ? 'p2mProgWrap' : 'm2pProgWrap');
+      const progBar = document.getElementById(isPc ? 'p2mProgBar' : 'm2pProgBar');
 
       if (!input.files || input.files.length === 0) {
         alert('Please select at least one file.');
@@ -213,16 +271,22 @@ app.get('/', (req, res) => {
       formData.append('direction', direction);
 
       btn.disabled = true;
+      progWrap.style.display = 'block';
+      progBar.style.width = '0%';
       statusEl.innerText = 'Uploading... 0%';
 
+      const startedAt = Date.now();
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/upload', true);
-      xhr.timeout = 180000;
+      xhr.timeout = 300000;
 
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
           const pct = Math.round((e.loaded / e.total) * 100);
-          statusEl.innerText = 'Uploading... ' + pct + '%';
+          const elapsed = Math.max((Date.now() - startedAt) / 1000, 0.2);
+          const mbps = ((e.loaded / (1024 * 1024)) / elapsed).toFixed(2);
+          progBar.style.width = pct + '%';
+          statusEl.innerText = 'Uploading... ' + pct + '% (' + mbps + ' MB/s)';
         }
       };
 
@@ -233,9 +297,15 @@ app.get('/', (req, res) => {
 
         if (xhr.status >= 200 && xhr.status < 300) {
           input.value = '';
+          progBar.style.width = '100%';
           statusEl.innerText = isPc ? 'Sent to Mobile!' : 'Sent to PC!';
-          setTimeout(() => { statusEl.innerText = ''; }, 3000);
+          setTimeout(() => {
+            statusEl.innerText = '';
+            progWrap.style.display = 'none';
+            progBar.style.width = '0%';
+          }, 2500);
         } else {
+          progWrap.style.display = 'none';
           statusEl.innerText = '';
           alert('Upload failed (' + xhr.status + '): ' + (data.error || xhr.statusText));
         }
@@ -243,14 +313,16 @@ app.get('/', (req, res) => {
 
       xhr.onerror = () => {
         btn.disabled = false;
+        progWrap.style.display = 'none';
         statusEl.innerText = '';
-        alert('Network error while uploading. Check connection or Render status.');
+        alert('Network error while uploading.');
       };
 
       xhr.ontimeout = () => {
         btn.disabled = false;
+        progWrap.style.display = 'none';
         statusEl.innerText = '';
-        alert('Upload timed out. Try fewer or smaller files.');
+        alert('Upload timed out.');
       };
 
       xhr.send(formData);
@@ -286,16 +358,14 @@ app.get('/', (req, res) => {
       ta.setAttribute('readonly', '');
       ta.style.position = 'fixed';
       ta.style.top = '-9999px';
-      ta.style.left = '-9999px';
       document.body.appendChild(ta);
       ta.focus();
       ta.select();
-      ta.setSelectionRange(0, ta.value.length);
       try {
         document.execCommand('copy');
         done();
       } catch (_) {
-        alert('Copy failed. Please copy manually.');
+        alert('Copy failed.');
       } finally {
         document.body.removeChild(ta);
       }
@@ -320,7 +390,6 @@ app.get('/', (req, res) => {
       const btnWrap = document.createElement('div');
       btnWrap.appendChild(btn);
       div.appendChild(btnWrap);
-
       document.getElementById(targetId).prepend(div);
     }
 
@@ -344,25 +413,16 @@ app.get('/', (req, res) => {
       const btnWrap = document.createElement('div');
       btnWrap.appendChild(btn);
       div.appendChild(btnWrap);
-
       document.getElementById(targetId).prepend(div);
     }
 
     if (!isPhone) {
       socket.on('receive-text', ({ direction, text }) => {
-        if (direction === 'p2m') {
-          renderTextItem('items', text, 'Sent to Mobile');
-        } else {
-          renderTextItem('items', text, 'From Mobile');
-        }
+        renderTextItem('items', text, direction === 'p2m' ? 'Sent to Mobile' : 'From Mobile');
       });
 
       socket.on('receive-file', ({ direction, file }) => {
-        if (direction === 'p2m') {
-          renderFileItem('items', file, 'Sent to Mobile');
-        } else {
-          renderFileItem('items', file, 'From Mobile');
-        }
+        renderFileItem('items', file, direction === 'p2m' ? 'Sent to Mobile' : 'From Mobile');
       });
     } else {
       const phoneBox = document.createElement('div');
@@ -383,6 +443,7 @@ app.get('/', (req, res) => {
 </html>`);
 });
 
+// QR endpoint
 app.get('/qr', async (req, res) => {
   try {
     const qr = await QRCode.toDataURL(req.query.text || '');
@@ -392,7 +453,10 @@ app.get('/qr', async (req, res) => {
   }
 });
 
+// Upload endpoint (single file or instant store-mode .zip)
 app.post('/upload', (req, res) => {
+  req.socket.setNoDelay(true);
+
   upload.array('files', 30)(req, res, (err) => {
     if (err) {
       return res.status(400).json({ error: err.message || 'Upload failed' });
@@ -407,22 +471,23 @@ app.post('/upload', (req, res) => {
 
     if (files.length === 1) {
       const f = files[0];
-      trackFile(room, f.filename);
+      trackFile(room, f.filename, f.originalname, false);
       io.to(room).emit('receive-file', {
         direction,
         file: {
           name: f.originalname,
-          url: '/uploads/' + f.filename,
+          url: '/download/' + f.filename,
           isZip: false
         }
       });
       return res.status(200).json({ ok: true });
     }
 
+    // Store mode (no CPU compression delay -> super fast ZIP)
     const zipName = 'noor-files-' + Date.now() + '.zip';
     const zipPath = path.join(uploadDir, zipName);
-    const output = fs.createWriteStream(zipPath);
-    const archive = archiver('zip', { zlib: { level: 6 } });
+    const output = fs.createWriteStream(zipPath, { highWaterMark: 1024 * 1024 });
+    const archive = archiver('zip', { store: true });
 
     let responded = false;
     const fail = (msg) => {
@@ -436,12 +501,12 @@ app.post('/upload', (req, res) => {
       for (const f of files) {
         try { fs.unlinkSync(f.path); } catch (_) {}
       }
-      trackFile(room, zipName);
+      trackFile(room, zipName, zipName, true);
       io.to(room).emit('receive-file', {
         direction,
         file: {
           name: zipName,
-          url: '/uploads/' + zipName,
+          url: '/download/' + zipName,
           isZip: true
         }
       });
@@ -462,10 +527,12 @@ app.post('/upload', (req, res) => {
   });
 });
 
+// Clear temporary files for room
 app.post('/clear', (req, res) => {
   const room = req.body && req.body.room;
   if (room && roomFiles.has(room)) {
     for (const fname of roomFiles.get(room)) {
+      fileMeta.delete(fname);
       try { fs.unlinkSync(path.join(uploadDir, fname)); } catch (_) {}
     }
     roomFiles.delete(room);
@@ -473,7 +540,11 @@ app.post('/clear', (req, res) => {
   res.json({ ok: true });
 });
 
+// Socket.io events
 io.on('connection', (socket) => {
+  if (socket.conn && socket.conn.transport && socket.conn.transport.socket) {
+    socket.conn.transport.socket.setNoDelay(true);
+  }
   socket.on('join-room', (room) => socket.join(room));
   socket.on('send-text', ({ room, direction, text }) => {
     if (room && typeof text === 'string') {
